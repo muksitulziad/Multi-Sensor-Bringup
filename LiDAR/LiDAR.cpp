@@ -146,13 +146,14 @@ int measure(ILidarDriver& driver, const Target& target, bool healthy) {
         std::cout << (targetPassed >= required ? "[PASS]" : "[FAIL]") << " Known target: "
                   << targetPassed << "/" << attempts << " within tolerance\n";
     else
-        std::cout << "[UNTESTED] Range and bearing accuracy. Supply a known target to check them.\n";
+        std::cout << "[UNTESTED] Range accuracy. Supply a known target to check its distance.\n";
     return healthy && stream && usable >= required && (!target.metres || targetPassed >= required) ? 0 : 1;
 }
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string usage = "Usage: lidar_check [PORT [TARGET_METRES BEARING_DEG [TOLERANCE_METRES]]]\n";
+    const std::string usage = "Usage: lidar_check [PORT [TARGET_METRES BEARING_DEG [TOLERANCE_METRES]]]\n"
+                              "Set RPLIDAR_BAUD to the receiver's baud rate (default 115200).\n";
     if (argc == 2 && std::string(argv[1]) == "--help") {
         std::cout << usage;
         return 0;
@@ -166,9 +167,20 @@ int main(int argc, char** argv) {
         return 2;
     }
     const char* port = argc > 1 ? argv[1] : "/dev/ttyUSB0";
+    int baud = 115200;
+    if (const char* setting = std::getenv("RPLIDAR_BAUD")) {
+        const std::string digits(setting);
+        const long rate = std::strtol(setting, nullptr, 10);
+        if (digits.find_first_not_of("0123456789") != std::string::npos ||
+            rate <= 0 || rate >= std::numeric_limits<int>::max()) {
+            std::cerr << "Invalid RPLIDAR_BAUD: " << setting << '\n';
+            return 2;
+        }
+        baud = static_cast<int>(rate);
+    }
     std::signal(SIGINT, interrupt);
-    std::cout << std::fixed << std::setprecision(2) << "RPLIDAR bench test | " << port << " @ 115200\n";
-    auto serial = createSerialPortChannel(port, 115200);
+    std::cout << std::fixed << std::setprecision(2) << "RPLIDAR bench test | " << port << " @ " << baud << '\n';
+    auto serial = createSerialPortChannel(port, baud);
     if (!serial) return sdkError("Create serial channel", serial.err);
     std::unique_ptr<IChannel> channel(*serial);
     auto created = createLidarDriver();
