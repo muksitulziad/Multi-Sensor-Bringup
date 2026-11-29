@@ -12,12 +12,12 @@ const char *MOTOR_NAMES[6] = {"RF", "RM(Off)", "RR", "LF", "LM(Off)", "LR"};
 
 // PER-MOTOR SPEED TABLE (Recalibrated)
 //                         FWD   BWD   RIGHT  LEFT
-int motorSpeeds[6][4] = {
+const int motorSpeeds[6][4] = {
     {86, 100, 164, 136}, // M1 (RF)
-    {90, 90, 150, 150},  // M2 (RM) - Disconnected
+    {0, 0, 0, 0},        // M2 (RM) - Disconnected
     {87, 118, 178, 136}, // M3 (RR)
     {90, 93, 154, 162},  // M4 (LF)
-    {90, 90, 150, 150},  // M5 (LM) - Disconnected
+    {0, 0, 0, 0},        // M5 (LM) - Disconnected
     {96, 81, 158, 136},  // M6 (LR)
 };
 // CMD index mapping: W=0, S=1, D=2, A=3
@@ -25,13 +25,17 @@ int motorSpeeds[6][4] = {
 // ---------------------------------------------------------------
 // ENCODER & RPS VARIABLES (8 Magnets = 8 Ticks per Revolution)
 // ---------------------------------------------------------------
-const unsigned long debounceDelay = 15; // ms
+const uint32_t minTickIntervalUs = 1000; // Reject edges closer than 1 ms.
+const uint32_t stopTimeoutUs = 1000000;
+portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
 
-volatile unsigned long tickInterval[6] = {0, 0, 0, 0, 0, 0};
-volatile unsigned long lastInterruptTime[6] = {0, 0, 0, 0, 0, 0};
-volatile bool newTick[6] = {false, false, false, false, false, false};
-
-float currentRPS[6] = {0, 0, 0, 0, 0, 0};
+struct EncoderState {
+  uint32_t lastTickUs;
+  uint32_t pendingIntervalUs;
+  bool hasBaseline;
+  bool resetSpeed;
+};
+EncoderState encoders[6] = {};
 float smoothedRPS[6] = {0, 0, 0, 0, 0, 0};
 
 char activeCmd = 'X';
@@ -43,21 +47,28 @@ unsigned long lastPrintTime = 0;
 // ---------------------------------------------------------------
 void IRAM_ATTR calcRev(int idx)
 {
-  unsigned long currentTime = millis();
-  unsigned long interval = currentTime - lastInterruptTime[idx];
-  if (interval > debounceDelay)
+  portENTER_CRITICAL_ISR(&encoderMux);
+  EncoderState &encoder = encoders[idx];
+  const uint32_t nowUs = micros();
+  const uint32_t interval = nowUs - encoder.lastTickUs;
+  if (!encoder.hasBaseline || interval > stopTimeoutUs)
   {
-    tickInterval[idx] = interval;
-    lastInterruptTime[idx] = currentTime;
-    newTick[idx] = true;
+    encoder.hasBaseline = true;
+    encoder.lastTickUs = nowUs;
+    encoder.pendingIntervalUs = 0;
+    encoder.resetSpeed = true;
   }
+  else if (interval >= minTickIntervalUs)
+  {
+    encoder.lastTickUs = nowUs;
+    encoder.pendingIntervalUs = interval;
+  }
+  portEXIT_CRITICAL_ISR(&encoderMux);
 }
 
 void IRAM_ATTR isr0() { calcRev(0); }
-void IRAM_ATTR isr1() { calcRev(1); }
 void IRAM_ATTR isr2() { calcRev(2); }
 void IRAM_ATTR isr3() { calcRev(3); }
-void IRAM_ATTR isr4() { calcRev(4); }
 void IRAM_ATTR isr5() { calcRev(5); }
 
 // ---------------------------------------------------------------
@@ -123,11 +134,11 @@ void applyMovement(char cmd)
 
 void handleCommand(char cmd)
 {
-  cmd = toupper(cmd);
+  cmd = toupper(static_cast<unsigned char>(cmd));
 
   if (cmd == 'P')
   {
-    speedOffset += 10;
+    speedOffset = constrain(speedOffset + 10, -255, 255);
     Serial.print("[CMD] Speed Offset Increased: ");
     Serial.println(speedOffset);
     if (activeCmd != 'X')
@@ -135,7 +146,7 @@ void handleCommand(char cmd)
   }
   else if (cmd == 'M')
   {
-    speedOffset -= 10;
+    speedOffset = constrain(speedOffset - 10, -255, 255);
     Serial.print("[CMD] Speed Offset Decreased: ");
     Serial.println(speedOffset);
     if (activeCmd != 'X')
@@ -170,10 +181,8 @@ void setup()
   }
 
   attachInterrupt(digitalPinToInterrupt(ENC_PINS[0]), isr0, FALLING);
-  attachInterrupt(digitalPinToInterrupt(ENC_PINS[1]), isr1, FALLING);
   attachInterrupt(digitalPinToInterrupt(ENC_PINS[2]), isr2, FALLING);
   attachInterrupt(digitalPinToInterrupt(ENC_PINS[3]), isr3, FALLING);
-  attachInterrupt(digitalPinToInterrupt(ENC_PINS[4]), isr4, FALLING);
   attachInterrupt(digitalPinToInterrupt(ENC_PINS[5]), isr5, FALLING);
 
   Serial.println("====================================================");
@@ -201,30 +210,27 @@ void loop()
 
   for (int i = 0; i < 6; i++)
   {
-    if (newTick[i])
+    portENTER_CRITICAL(&encoderMux);
+    EncoderState &encoder = encoders[i];
+    const uint32_t nowUs = micros();
+    if (encoder.hasBaseline && nowUs - encoder.lastTickUs > stopTimeoutUs)
     {
-      noInterrupts();
-      unsigned long interval = tickInterval[i];
-      newTick[i] = false;
-      interrupts();
-
-      if (interval > 0)
-      {
-        // 1 tick = 1/8 rev -> RPS = 1000 / (8 * interval) = 125.0 / interval
-        currentRPS[i] = 125.0 / (float)interval;
-        if (smoothedRPS[i] == 0.0)
-          smoothedRPS[i] = currentRPS[i];
-        smoothedRPS[i] = (smoothedRPS[i] * 0.7) + (currentRPS[i] * 0.3);
-      }
+      encoder.hasBaseline = false;
+      encoder.pendingIntervalUs = 0;
+      encoder.resetSpeed = true;
     }
+    const uint32_t interval = encoder.pendingIntervalUs;
+    const bool resetSpeed = encoder.resetSpeed;
+    encoder.pendingIntervalUs = 0;
+    encoder.resetSpeed = false;
+    portEXIT_CRITICAL(&encoderMux);
 
-    if (currentMillis - lastInterruptTime[i] > 1000)
+    if (resetSpeed)
+      smoothedRPS[i] = 0;
+    if (interval > 0)
     {
-      if (smoothedRPS[i] > 0)
-      {
-        currentRPS[i] = 0;
-        smoothedRPS[i] = 0;
-      }
+      const float rps = 125000.0f / interval; // Eight pulses per revolution.
+      smoothedRPS[i] = smoothedRPS[i] == 0 ? rps : 0.7f * smoothedRPS[i] + 0.3f * rps;
     }
   }
 
@@ -238,7 +244,6 @@ void loop()
 
     for (int i = 0; i < 6; i++)
     {
-      // if (i == 1 || i == 4) continue;
       Serial.print(MOTOR_NAMES[i]);
       Serial.print(": ");
       Serial.print(smoothedRPS[i], 2);
