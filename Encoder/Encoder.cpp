@@ -4,21 +4,21 @@
 // HARDWARE PIN MAPPING (ESP32-S3)
 // Indexing: [0]=RF, [1]=RM(Offline), [2]=RR, [3]=LF, [4]=LM(Offline), [5]=LR
 // ---------------------------------------------------------------
-const int PWM_PINS[6] = {41, 5,  7,  6,  42, 4};
+const int PWM_PINS[6] = {41, 5, 7, 6, 42, 4};
 const int DIR_PINS[6] = {40, 10, 12, 11, 13, 9};
-const int ENC_PINS[6] = {39, 16, 18, 17, 8,  15};
+const int ENC_PINS[6] = {39, 16, 18, 17, 8, 15};
 
-const char* MOTOR_NAMES[6] = {"RF", "RM(Off)", "RR", "LF", "LM(Off)", "LR"};
+const char *MOTOR_NAMES[6] = {"RF", "RM(Off)", "RR", "LF", "LM(Off)", "LR"};
 
 // PER-MOTOR SPEED TABLE (Recalibrated)
 //                         FWD   BWD   RIGHT  LEFT
 int motorSpeeds[6][4] = {
-  {86,   100,  164,  136},   // M1 (RF)
-  {90,   90,   150,  150},   // M2 (RM) - Disconnected
-  {87,   118,  178,  136},   // M3 (RR)
-  {90,   93,   154,  162},   // M4 (LF)
-  {90,   90,   150,  150},   // M5 (LM) - Disconnected
-  {96,   81,   158,  136},   // M6 (LR)
+    {86, 100, 164, 136}, // M1 (RF)
+    {90, 90, 150, 150},  // M2 (RM) - Disconnected
+    {87, 118, 178, 136}, // M3 (RR)
+    {90, 93, 154, 162},  // M4 (LF)
+    {90, 90, 150, 150},  // M5 (LM) - Disconnected
+    {96, 81, 158, 136},  // M6 (LR)
 };
 // CMD index mapping: W=0, S=1, D=2, A=3
 
@@ -31,7 +31,7 @@ volatile unsigned long tickInterval[6] = {0, 0, 0, 0, 0, 0};
 volatile unsigned long lastInterruptTime[6] = {0, 0, 0, 0, 0, 0};
 volatile bool newTick[6] = {false, false, false, false, false, false};
 
-float currentRPS[6]  = {0, 0, 0, 0, 0, 0};
+float currentRPS[6] = {0, 0, 0, 0, 0, 0};
 float smoothedRPS[6] = {0, 0, 0, 0, 0, 0};
 
 char activeCmd = 'X';
@@ -41,10 +41,12 @@ unsigned long lastPrintTime = 0;
 // ---------------------------------------------------------------
 // INTERRUPT SERVICE ROUTINES (ISRs)
 // ---------------------------------------------------------------
-void IRAM_ATTR calcRev(int idx) {
+void IRAM_ATTR calcRev(int idx)
+{
   unsigned long currentTime = millis();
   unsigned long interval = currentTime - lastInterruptTime[idx];
-  if (interval > debounceDelay) {
+  if (interval > debounceDelay)
+  {
     tickInterval[idx] = interval;
     lastInterruptTime[idx] = currentTime;
     newTick[idx] = true;
@@ -61,23 +63,48 @@ void IRAM_ATTR isr5() { calcRev(5); }
 // ---------------------------------------------------------------
 // MOTOR MOVEMENT LOGIC
 // ---------------------------------------------------------------
-void applyMovement(char cmd) {
-  if (cmd == 'X') {
-    for (int i = 0; i < 6; i++) analogWrite(PWM_PINS[i], 0);
+void applyMovement(char cmd)
+{
+  if (cmd == 'X')
+  {
+    for (int i = 0; i < 6; i++)
+      analogWrite(PWM_PINS[i], 0);
     return;
   }
 
   int cmdIdx;
   bool rightDir, leftDir;
 
-  if      (cmd == 'W') { cmdIdx = 0; rightDir = HIGH; leftDir = HIGH; }
-  else if (cmd == 'S') { cmdIdx = 1; rightDir = LOW;  leftDir = LOW;  }
-  else if (cmd == 'D') { cmdIdx = 2; rightDir = LOW;  leftDir = HIGH; }
-  else if (cmd == 'A') { cmdIdx = 3; rightDir = HIGH; leftDir = LOW;  }
-  else return;
+  if (cmd == 'W')
+  {
+    cmdIdx = 0;
+    rightDir = HIGH;
+    leftDir = HIGH;
+  }
+  else if (cmd == 'S')
+  {
+    cmdIdx = 1;
+    rightDir = LOW;
+    leftDir = LOW;
+  }
+  else if (cmd == 'D')
+  {
+    cmdIdx = 2;
+    rightDir = LOW;
+    leftDir = HIGH;
+  }
+  else if (cmd == 'A')
+  {
+    cmdIdx = 3;
+    rightDir = HIGH;
+    leftDir = LOW;
+  }
+  else
+    return;
 
   // Right Side Motors (0, 1, 2)
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 3; i++)
+  {
     digitalWrite(DIR_PINS[i], rightDir);
     int basePwm = motorSpeeds[i][cmdIdx];
     int finalPwm = (basePwm == 0) ? 0 : constrain(basePwm + speedOffset, 0, 255);
@@ -85,7 +112,8 @@ void applyMovement(char cmd) {
   }
 
   // Left Side Motors (3, 4, 5)
-  for (int i = 3; i < 6; i++) {
+  for (int i = 3; i < 6; i++)
+  {
     digitalWrite(DIR_PINS[i], leftDir);
     int basePwm = motorSpeeds[i][cmdIdx];
     int finalPwm = (basePwm == 0) ? 0 : constrain(basePwm + speedOffset, 0, 255);
@@ -93,24 +121,31 @@ void applyMovement(char cmd) {
   }
 }
 
-void handleCommand(char cmd) {
+void handleCommand(char cmd)
+{
   cmd = toupper(cmd);
 
-  if (cmd == 'P') {
+  if (cmd == 'P')
+  {
     speedOffset += 10;
     Serial.print("[CMD] Speed Offset Increased: ");
     Serial.println(speedOffset);
-    if (activeCmd != 'X') applyMovement(activeCmd);
+    if (activeCmd != 'X')
+      applyMovement(activeCmd);
   }
-  else if (cmd == 'M') {
+  else if (cmd == 'M')
+  {
     speedOffset -= 10;
     Serial.print("[CMD] Speed Offset Decreased: ");
     Serial.println(speedOffset);
-    if (activeCmd != 'X') applyMovement(activeCmd);
+    if (activeCmd != 'X')
+      applyMovement(activeCmd);
   }
-  else if (cmd == 'W' || cmd == 'A' || cmd == 'S' || cmd == 'D' || cmd == 'X') {
+  else if (cmd == 'W' || cmd == 'A' || cmd == 'S' || cmd == 'D' || cmd == 'X')
+  {
     activeCmd = cmd;
-    if (activeCmd == 'X') speedOffset = 0;
+    if (activeCmd == 'X')
+      speedOffset = 0;
     Serial.print("[CMD] Active Mode: ");
     Serial.println(activeCmd);
     applyMovement(activeCmd);
@@ -120,11 +155,13 @@ void handleCommand(char cmd) {
 // ---------------------------------------------------------------
 // SETUP
 // ---------------------------------------------------------------
-void setup() {
+void setup()
+{
   Serial.begin(115200);
   delay(1000);
 
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 6; i++)
+  {
     pinMode(PWM_PINS[i], OUTPUT);
     pinMode(DIR_PINS[i], OUTPUT);
     pinMode(ENC_PINS[i], INPUT_PULLUP);
@@ -149,52 +186,64 @@ void setup() {
 // ---------------------------------------------------------------
 // LOOP
 // ---------------------------------------------------------------
-void loop() {
+void loop()
+{
   unsigned long currentMillis = millis();
 
-  if (Serial.available() > 0) {
+  if (Serial.available() > 0)
+  {
     char incomingChar = Serial.read();
-    if (incomingChar != '\n' && incomingChar != '\r') {
+    if (incomingChar != '\n' && incomingChar != '\r')
+    {
       handleCommand(incomingChar);
     }
   }
 
-  for (int i = 0; i < 6; i++) {
-    if (newTick[i]) {
+  for (int i = 0; i < 6; i++)
+  {
+    if (newTick[i])
+    {
       noInterrupts();
       unsigned long interval = tickInterval[i];
       newTick[i] = false;
       interrupts();
 
-      if (interval > 0) {
+      if (interval > 0)
+      {
         // 1 tick = 1/8 rev -> RPS = 1000 / (8 * interval) = 125.0 / interval
         currentRPS[i] = 125.0 / (float)interval;
-        if (smoothedRPS[i] == 0.0) smoothedRPS[i] = currentRPS[i];
+        if (smoothedRPS[i] == 0.0)
+          smoothedRPS[i] = currentRPS[i];
         smoothedRPS[i] = (smoothedRPS[i] * 0.7) + (currentRPS[i] * 0.3);
       }
     }
 
-    if (currentMillis - lastInterruptTime[i] > 1000) {
-      if (smoothedRPS[i] > 0) {
+    if (currentMillis - lastInterruptTime[i] > 1000)
+    {
+      if (smoothedRPS[i] > 0)
+      {
         currentRPS[i] = 0;
         smoothedRPS[i] = 0;
       }
     }
   }
 
-  if (currentMillis - lastPrintTime >= 300) {
+  if (currentMillis - lastPrintTime >= 300)
+  {
     Serial.print("Mode: ");
     Serial.print(activeCmd);
     Serial.print(" | Offset: ");
     Serial.print(speedOffset);
     Serial.print(" || RPS -> ");
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 6; i++)
+    {
       // if (i == 1 || i == 4) continue;
       Serial.print(MOTOR_NAMES[i]);
       Serial.print(": ");
       Serial.print(smoothedRPS[i], 2);
-      if (i < 5) Serial.print(" | ");
+      if (i < 5)
+        Serial.print(" | ");
     }
     Serial.println();
     lastPrintTime = currentMillis;
