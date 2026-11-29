@@ -1,5 +1,3 @@
-#include "fix_quality.hpp"
-
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -150,9 +148,11 @@ std::string_view readPositionFix(std::string_view sentence, PositionFix &fix) {
     if (!readWholeNumber(fields[6], fix.qualityCode)) {
         return "invalid fix quality";
     }
-    error = gps::fixQualityError(fix.qualityCode);
-    if (!error.empty()) {
-        return error;
+    if (fix.qualityCode == 0) {
+        return "no GNSS fix";
+    }
+    if (fix.qualityCode < 1 || fix.qualityCode > 5) {
+        return "fix quality is not a live GNSS solution";
     }
     if (!readWholeNumber(fields[7], fix.satelliteCount)) {
         return "invalid satellite count";
