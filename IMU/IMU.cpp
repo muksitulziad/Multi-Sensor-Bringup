@@ -15,12 +15,12 @@ bool online;
 RTC_DATA_ATTR uint8_t firstAddress = 0x4A;
 uint32_t retryAt, nextPacket, missing, invalid, dropped;
 
-struct Stream {
-    float value[4];
-    uint64_t time;
-    uint32_t received;
-    uint8_t sequence, accuracy;
-    bool fresh;
+//struct Stream {
+  //  float value[4];
+    //uint64_t time;
+    //uint32_t received;
+    //uint8_t sequence, accuracy;
+    //bool fresh;
 };
 Stream streams[3]; // game rotation, gyro, accel
 
