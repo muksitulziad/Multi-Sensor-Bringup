@@ -1,184 +1,161 @@
-#include <iostream>
-#include <iomanip>
-#include <cmath>
-#include <cstring>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/ioctl.h>
-#include <linux/spi/spidev.h>
-#include <chrono>
-#include <thread>
+// Standalone ESP32-S3 BNO080 acquisition. Wire protocol is decoded by bridge.py.
+#include <Arduino.h>
+#include <Wire.h>
+#include <SparkFun_BNO08x_Arduino_Library.h>
+#include <esp_timer.h>
+#include <esp_rom_crc.h>
 
-const char* SPI_DEVICE = "/dev/spidev0.0";
-const uint32_t SPI_SPEED = 1000000; // 1 MHz (কনফিগারেশনের পর 10 MHz পর্যন্ত বাড়ানো যায়)
+namespace {
+constexpr int sdaPin = 1, sclPin = 2, interruptPin = 14;
+constexpr uint32_t busHz = 100000;
+constexpr uint32_t retryMs = 1000, staleMs = 250;
+BNO08x imu;
+esp_timer_handle_t operationTimer;
+bool online;
+RTC_DATA_ATTR uint8_t firstAddress = 0x4A;
+uint32_t retryAt, nextPacket, missing, invalid, dropped;
 
-// রেজিস্টার অ্যাড্রেস (MPU9250 / MPU6500)
-const uint8_t REG_PWR_MGMT_1   = 0x6B;
-const uint8_t REG_USER_CTRL    = 0x6A;
-const uint8_t REG_CONFIG       = 0x1A;
-const uint8_t REG_ACCEL_XOUT_H = 0x3B;
-const uint8_t REG_WHO_AM_I     = 0x75;
-
-class JetsonSPIMU {
-private:
-    int spi_fd;
-    double gx_off = 0, gy_off = 0, gz_off = 0;
-    double ax_off = 0, ay_off = 0, az_off = 0;
-    double roll = 0, pitch = 0, yaw = 0;
-
-    // SPI ফুল-ডুপ্লেক্স ট্রান্সফার ফাংশন
-    void spiTransfer(uint8_t* tx, uint8_t* rx, size_t len) {
-        struct spi_ioc_transfer tr;
-        std::memset(&tr, 0, sizeof(tr));
-        tr.tx_buf = reinterpret_cast<unsigned long>(tx);
-        tr.rx_buf = reinterpret_cast<unsigned long>(rx);
-        tr.len = len;
-        tr.speed_hz = SPI_SPEED;
-        tr.bits_per_word = 8;
-
-        if (ioctl(spi_fd, SPI_IOC_MESSAGE(1), &tr) < 1) {
-            std::cerr << "[ERROR] SPI ট্রান্সফার ব্যর্থ হয়েছে!\n";
-        }
-    }
-
-    void writeRegister(uint8_t reg, uint8_t val) {
-        uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7F), val}; // MSB = 0 মানে Write
-        uint8_t rx[2] = {0};
-        spiTransfer(tx, rx, 2);
-    }
-
-    uint8_t readRegister(uint8_t reg) {
-        uint8_t tx[2] = {static_cast<uint8_t>(reg | 0x80), 0x00}; // MSB = 1 মানে Read
-        uint8_t rx[2] = {0};
-        spiTransfer(tx, rx, 2);
-        return rx[1];
-    }
-
-public:
-    bool init() {
-        spi_fd = open(SPI_DEVICE, O_RDWR);
-        if (spi_fd < 0) {
-            std::cerr << "[ERROR] SPI ডিভাইস ওপেন করা যায়নি: " << SPI_DEVICE << "\n";
-            return false;
-        }
-
-        uint8_t mode = SPI_MODE_3; // MPU সিরিজের জন্য SPI Mode 3 (বা Mode 0)
-        uint8_t bits = 8;
-        ioctl(spi_fd, SPI_IOC_WR_MODE, &mode);
-        ioctl(spi_fd, SPI_IOC_WR_BITS_PER_WORD, &bits);
-        ioctl(spi_fd, SPI_IOC_WR_MAX_SPEED_HZ, &SPI_SPEED);
-
-        // ১. চিপ রিসেট ও I2C ইন্টারফেস ডিজেবল করে পিওর SPI মোড চালু
-        writeRegister(REG_PWR_MGMT_1, 0x80);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        writeRegister(REG_PWR_MGMT_1, 0x01); // Auto clock select
-        writeRegister(REG_USER_CTRL, 0x10);  // I2C_IF_DIS = 1 (শুধু SPI চালু রাখবে)
-        writeRegister(REG_CONFIG, 0x03);     // DLPF ফিল্টার
-
-        // ২. WHO_AM_I ভেরিফিকেশন (MPU9250 = 0x71, MPU6500 = 0x70)
-        uint8_t id = readRegister(REG_WHO_AM_I);
-        std::cout << "[INFO] SPI WHO_AM_I ID: 0x" << std::hex << (int)id << std::dec << "\n";
-        if (id == 0x00 || id == 0xFF) {
-            std::cerr << "[ERROR] SPI কানেকশন কাজ করছে না (MOSI/MISO/CS পিন চেক করুন)!\n";
-            return false;
-        }
-        std::cout << "[PASS] হাই-স্পিড SPI কমিউনিকেশন সফল!\n";
-        return true;
-    }
-
-    // একটাই SPI বার্স্ট ট্রান্সফারে ১৪ বাইট ডেটা পড়া (অত্যন্ত দ্রুত)
-    void readBurstData(double &ax, double &ay, double &az, double &gx, double &gy, double &gz) {
-        uint8_t tx[15] = {0};
-        uint8_t rx[15] = {0};
-        tx[0] = REG_ACCEL_XOUT_H | 0x80; // Read কমান্ড
-
-        spiTransfer(tx, rx, 15);
-
-        int16_t raw_ax = (rx[1] << 8) | rx[2];
-        int16_t raw_ay = (rx[3] << 8) | rx[4];
-        int16_t raw_az = (rx[5] << 8) | rx[6];
-        int16_t raw_gx = (rx[9] << 8) | rx[10];
-        int16_t raw_gy = (rx[11] << 8) | rx[12];
-        int16_t raw_gz = (rx[13] << 8) | rx[14];
-
-        ax = (raw_ax / 16384.0) - ax_off;
-        ay = (raw_ay / 16384.0) - ay_off;
-        az = (raw_az / 16384.0) - az_off;
-
-        gx = (raw_gx / 131.0) - gx_off;
-        gy = (raw_gy / 131.0) - gy_off;
-        gz = (raw_gz / 131.0) - gz_off;
-    }
-
-    void calibrate(int samples = 500) {
-        std::cout << "[INFO] হাই-স্পিড ক্যালিব্রেশন চলছে (সেন্সর স্থির রাখুন)...\n";
-        double sax = 0, say = 0, saz = 0, sgx = 0, sgy = 0, sgz = 0;
-
-        for (int i = 0; i < samples; ++i) {
-            double ax, ay, az, gx, gy, gz;
-            readBurstData(ax, ay, az, gx, gy, gz);
-            sax += ax; say += ay; saz += (az - 1.0);
-            sgx += gx; sgy += gy; sgz += gz;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        ax_off = sax / samples; ay_off = say / samples; az_off = saz / samples;
-        gx_off = sgx / samples; gy_off = sgy / samples; gz_off = sgz / samples;
-        std::cout << "[PASS] ক্যালিব্রেশন সম্পন্ন!\n\n";
-    }
-
-    void run1000HzLoop() {
-        auto prev = std::chrono::steady_clock::now();
-        int count = 0;
-        double timer = 0.0;
-
-        while (true) {
-            auto now = std::chrono::steady_clock::now();
-            double dt = std::chrono::duration<double>(now - prev).count();
-            prev = now;
-
-            double ax, ay, az, gx, gy, gz;
-            readBurstData(ax, ay, az, gx, gy, gz);
-
-            double acc_roll  = std::atan2(ay, az) * 180.0 / M_PI;
-            double acc_pitch = std::atan2(-ax, std::sqrt(ay * ay + az * az)) * 180.0 / M_PI;
-
-            roll  = 0.98 * (roll + gx * dt) + 0.02 * acc_roll;
-            pitch = 0.98 * (pitch + gy * dt) + 0.02 * acc_pitch;
-            yaw  += gz * dt;
-
-            count++;
-            timer += dt;
-
-            // প্রতি ১০০ মিলিসেকেন্ডে (10 Hz) টার্মিনালে প্রিন্ট (ভেতরে লুপ চলছে ~1000 Hz-এ)
-            if (timer >= 0.1) {
-                double hz = count / timer;
-                double g_norm = std::sqrt(ax * ax + ay * ay + az * az);
-                bool ok = (std::abs(g_norm - 1.0) < 0.05);
-
-                std::cout << std::fixed << std::setprecision(2)
-                          << "Rate: " << std::setw(6) << hz << " Hz | "
-                          << "Roll: " << std::setw(6) << roll << "° | "
-                          << "Pitch: " << std::setw(6) << pitch << "° | "
-                          << "Yaw: " << std::setw(6) << yaw << "° | "
-                          << "|G|: " << g_norm << "g "
-                          << (ok ? "[ACCURATE]" : "[MOTION]")
-                          << "\r" << std::flush;
-                count = 0;
-                timer = 0.0;
-            }
-            std::this_thread::sleep_for(std::chrono::microseconds(800)); // ~1000 Hz টার্গেট
-        }
-    }
-
-    ~JetsonSPIMU() {
-        if (spi_fd >= 0) close(spi_fd);
-    }
+struct Stream {
+    float value[4];
+    uint64_t time;
+    uint32_t received;
+    uint8_t sequence, accuracy;
+    bool fresh;
 };
+Stream streams[3]; // game rotation, gyro, accel
 
-int main() {
-    JetsonSPIMU imu;
-    if (!imu.init()) return -1;
-    imu.calibrate(500);
-    imu.run1000HzLoop();
-    return 0;
+void report(void *, sh2_SensorEvent_t *event) {
+    int id = event->reportId;
+    int index;
+    if (id == SH2_GAME_ROTATION_VECTOR) index = 0;
+    else if (id == SH2_GYROSCOPE_CALIBRATED) index = 1;
+    else if (id == SH2_ACCELEROMETER) index = 2;
+    else return;
+
+    sh2_SensorValue_t v{};
+    if (event->len < (index == 0 ? 12 : 10) || sh2_decodeSensorEvent(&v, event) != SH2_OK) {
+        ++invalid;
+        return;
+    }
+    auto &s = streams[index];
+    const uint64_t arrivalUs = esp_timer_get_time();
+    if (s.time && v.sequence == s.sequence) {
+        ++invalid;
+        return;
+    }
+    float data[4]{};
+    if (index == 0) {
+        auto q = v.un.gameRotationVector;
+        float norm = sqrtf(q.i*q.i + q.j*q.j + q.k*q.k + q.real*q.real);
+        if (!(norm >= 0.95f && norm <= 1.05f)) { ++invalid; return; }
+        data[0]=q.i/norm; data[1]=q.j/norm; data[2]=q.k/norm; data[3]=q.real/norm;
+    } else {
+        if (index == 1) {
+            auto g = v.un.gyroscope;
+            data[0]=g.x; data[1]=g.y; data[2]=g.z;
+        } else {
+            auto a = v.un.accelerometer;
+            data[0]=a.x; data[1]=a.y; data[2]=a.z;
+        }
+        for (int i=0; i<3; ++i) {
+            if (!isfinite(data[i]) || fabsf(data[i]) > (index == 1 ? 35.1f : 79.0f)) {
+                ++invalid;
+                return;
+            }
+        }
+    }
+    if (s.fresh) ++dropped;
+    if (s.time) missing += uint8_t(v.sequence - s.sequence - 1);
+    memcpy(s.value, data, sizeof(data));
+    s.sequence=v.sequence; s.time=arrivalUs; s.accuracy=v.status;
+    s.received=millis(); s.fresh=true;
+}
+
+bool configure() {
+    memset(streams, 0, sizeof(streams));
+    for (auto &s : streams) s.received = millis();
+    uint8_t mask = SH2_CAL_ACCEL | SH2_CAL_GYRO, actual = 0;
+    return sh2_setSensorCallback(report, nullptr) == SH2_OK &&
+           sh2_setCalConfig(mask) == SH2_OK && sh2_getCalConfig(&actual) == SH2_OK &&
+           actual == mask && imu.enableGameRotationVector(10) &&
+           imu.enableGyro(10) && imu.enableAccelerometer(10);
+}
+
+bool connectSensor() {
+    const uint8_t addresses[] = {firstAddress, uint8_t(firstAddress ^ 1)};
+    for (uint8_t address : addresses) {
+        Wire.beginTransmission(address);
+        if (Wire.endTransmission() != 0) continue;
+        // Some upstream SH-2 control operations wait indefinitely for a reply.
+        // Restart this standalone MCU if a handshake loses the sensor midway.
+        firstAddress = address ^ 1; // Try the other strap first after a handshake reboot.
+        ESP_ERROR_CHECK(esp_timer_start_once(operationTimer, 3000000));
+        if (!imu.begin(address, Wire)) { ESP.restart(); }
+        imu.wasReset();
+        bool ok = configure();
+        esp_timer_stop(operationTimer);
+        if (ok) { firstAddress = address; return true; }
+        sh2_close();
+    }
+    return false;
+}
+
+void emit() {
+    for (auto &s : streams) if (!s.fresh) return;
+    auto earliest = streams[0].time, latest = earliest;
+    for (auto &s : streams) {
+        earliest = std::min(earliest, s.time);
+        latest = std::max(latest, s.time);
+    }
+    if (latest - earliest > 10000) {
+        for (auto &s : streams) if (s.time == earliest) s.fresh=false;
+        ++dropped;
+        return;
+    }
+    // Little-endian binary payload, followed by ESP ROM CRC32 (IEEE).
+    uint8_t frame[75] = {'B','N','O','1'};
+    size_t offset = 4;
+    auto append = [&](const void *p, size_t n) { memcpy(frame+offset,p,n); offset+=n; };
+    append(&nextPacket,4); ++nextPacket;
+    append(&streams[0].time,8);
+    for (int i=0;i<3;++i) append(streams[i].value, i == 0 ? 16 : 12);
+    for (auto &s : streams) { append(&s.accuracy,1); s.fresh=false; }
+    append(&missing,4); append(&invalid,4); append(&dropped,4);
+    uint32_t crc = esp_rom_crc32_le(0,frame,offset);
+    append(&crc,4);
+    if (Serial.availableForWrite() >= int(offset)) Serial.write(frame,offset);
+    else ++dropped;
+}
+}
+
+void setup() {
+    Serial.setTxBufferSize(1024);
+    Serial.begin(460800);
+    pinMode(interruptPin, INPUT_PULLUP);
+    esp_timer_create_args_t timer{};
+    timer.callback = [](void*) { ESP.restart(); };
+    timer.name = "imu-control";
+    ESP_ERROR_CHECK(esp_timer_create(&timer,&operationTimer));
+    Wire.begin(sdaPin,sclPin,busHz);
+    Wire.setTimeOut(20);
+}
+
+void loop() {
+    if (!online) {
+        if (int32_t(millis()-retryAt) < 0) { vTaskDelay(1); return; }
+        online=connectSensor();
+        retryAt=millis()+retryMs;
+        return;
+    }
+    if (digitalRead(interruptPin) == LOW) sh2_service();
+    else vTaskDelay(1);
+    bool stale = false;
+    for (auto &s : streams) stale |= millis()-s.received > staleMs;
+    if (imu.wasReset() || stale) {
+        sh2_close();
+        online=false;
+        retryAt=millis()+retryMs;
+        return;
+    }
+    emit();
 }
