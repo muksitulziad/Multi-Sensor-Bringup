@@ -40,7 +40,7 @@ bool readWholeNumber(std::string_view text, int &number) {
     }
     const char *end = text.data() + text.size();
     auto result = std::from_chars(text.data(), end, number);
-    return result.ec == std::errc{} && result.ptr == end;
+   // return result.ec == std::errc{} && result.ptr == end;
 }
 
 bool readDecimal(std::string_view text, double &number) {
