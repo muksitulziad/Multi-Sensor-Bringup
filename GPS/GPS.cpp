@@ -29,7 +29,7 @@ struct PositionFix {
     int satelliteCount;
 };
 
-bool isDigit(char character) {
+//bool isDigit(char character) {
     return character >= '0' && character <= '9';
 }
 
